@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>StockLine - Inventario y movimientos</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<style>
+:root{--ink:#14213d;--teal:#0f766e;--bg:#eef1f4}
+body{background:var(--bg);font-family:"Segoe UI",system-ui,sans-serif}
+.shell{display:flex;min-height:100vh}main{min-width:0}
+.side{width:230px;background:var(--ink);padding:1.25rem 1rem;flex-shrink:0}
+.side h1{color:#fff;font-size:1.3rem;margin-bottom:1rem}
+.side a{display:block;color:#b8c2d6;padding:.5rem .75rem;border-radius:6px;text-decoration:none}
+.side a:hover{background:#1f2f55;color:#fff}.side a.on{background:var(--teal);color:#fff}
+.btn-teal{background:var(--teal);color:#fff}.btn-teal:hover{background:#0b5f58;color:#fff}
+.auth{max-width:400px;margin:9vh auto;padding:0 1rem}
+.table-wrap{overflow-x:auto}
+@media(max-width:768px){.shell{flex-direction:column}.side{width:100%}}
+</style></head><body><div id="app"></div>
+<script>
+'use strict';
+/* ===== Helpers ===== */
+const $=(s,r=document)=>r.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
+const tick=()=>fetch('data:,ok').catch(()=>{});            // async (Fetch) round trip used by every DAO call
+const PERMS=['products','categories','warehouses','movements','users','roles','files','reports'];
+const PL={products:'productos',categories:'categorías',warehouses:'almacenes',movements:'movimientos',users:'usuarios',roles:'roles',files:'archivos',reports:'informes'};
+const H={
+ esc:s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])),
+ hash(s){let h=5381;for(const c of s)h=((h*33)^c.charCodeAt(0))>>>0;return h.toString(36)},
+ csv(rows,cols){const q=v=>{v=String(v??'');return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v};return[cols.join(','),...rows.map(r=>cols.map(c=>q(r[c])).join(','))].join('\n')},
+ parse(t){const rows=[];let r=[],v='',q=false;for(let i=0;i<t.length;i++){const c=t[i];
+  if(q){if(c=='"'){if(t[i+1]=='"'){v+='"';i++}else q=false}else v+=c}
+  else if(c=='"')q=true;else if(c==','){r.push(v);v=''}else if(c=='\n'){r.push(v);rows.push(r);r=[];v=''}else v+=c}
+  if(v||r.length){r.push(v);rows.push(r)}const h=rows.shift()||[];return rows.map(a=>Object.fromEntries(h.map((k,i)=>[k,a[i]??''])))},
+ save(name,mime,text){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:mime}));a.download=name;a.click()},
+ now:()=>new Date().toISOString().slice(0,16).replace('T',' ')
+};
+const flash=(m,t='success')=>{const b=$('#flash');if(!b)return;b.innerHTML=`<div class="alert alert-${t}">${H.esc(m)}</div>`;setTimeout(()=>b.innerHTML='',5000)};
+const C={ // cookies: set / read / expire / delete
+ set(n,v,sec=2592000){document.cookie=`${n}=${encodeURIComponent(v)};max-age=${sec};path=/;SameSite=Lax`},
+ get(n){const m=document.cookie.split('; ').find(c=>c.startsWith(n+'='));return m?decodeURIComponent(m.split('=')[1]):null},
+ del(n){document.cookie=`${n}=;max-age=0;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/`},
+ all:()=>document.cookie?document.cookie.split('; ').map(c=>c.split('=')):[]
+};
+/* ===== DAO layer: every table is stored as CSV text in localStorage ===== */
+class DAO{
+ constructor(t,cols){this.t=t;this.cols=cols}
+ _r(){return H.parse(localStorage.getItem('csv_'+this.t)||this.cols.join(','))}
+ _w(rows){localStorage.setItem('csv_'+this.t,H.csv(rows,this.cols))}
+ async all(){await tick();return this._r()}
+ async find(id){return(await this.all()).find(r=>r.id==id)}
+ async save(o){const rows=this._r();
+  if(o.id){const i=rows.findIndex(r=>r.id==o.id);rows[i]={...rows[i],...o}}
+  else{o.id=String(Math.max(0,...rows.map(r=>+r.id))+1);rows.push(o)}
+  this._w(rows);return o}
+ async del(id){await tick();this._w(this._r().filter(r=>r.id!=id))}
+}
+const D={roles:new DAO('roles',['id','name','perms']),users:new DAO('users',['id','name','email','pass','role_id']),
+ categories:new DAO('categories',['id','name']),warehouses:new DAO('warehouses',['id','name']),
+ products:new DAO('products',['id','sku','name','category_id','price']),stock:new DAO('stock',['id','product_id','warehouse_id','qty']),
+ movements:new DAO('movements',['id','date','type','product_id','from','to','qty','user']),files:new DAO('files',['id','path','type','content'])};
+function seed(){if(localStorage.csv_roles)return;
+ D.roles._w([
+  {id:1,name:'Admin',perms:PERMS.join('|')},
+  {id:2,name:'Operador',perms:'products|categories|warehouses|movements|files|reports'},
+  {id:3,name:'Auditor',perms:'reports|movements|files'},
+  {id:4,name:'Almacenista',perms:'products|movements|files'}
+ ]);
+ D.users._w([
+  {id:1,name:'Admin',email:'admin@demo.com',pass:H.hash('admin123'),role_id:1},
+  {id:2,name:'Olga Operadora',email:'op@demo.com',pass:H.hash('op123'),role_id:2},
+  {id:3,name:'Marco Auditor',email:'audit@demo.com',pass:H.hash('audit123'),role_id:3},
+  {id:4,name:'Carlos Almacén',email:'almacen@demo.com',pass:H.hash('alm123'),role_id:4}
+ ]);
+ const cats=['Electrónica','Herramientas','Ferretería','Oficina','Iluminación','Seguridad','Redes y Conectividad','Empaque'];
+ const whs=['Principal','Norte','Sur','Tienda Centro','CEDIS Bajío'];
+ const prods=[
+  ['EL-100','Cable USB-C 2m',1,6.5],['EL-101','Cargador 65W GaN',1,24],['EL-102','Audífonos Bluetooth',1,32.9],['EL-103','Batería externa 20000mAh',1,29],['EL-104','Multímetro digital',1,27.5],
+  ['TL-200','Taladro inalámbrico 18V',2,89],['TL-201','Juego de destornilladores (12 pzas)',2,15.5],['TL-202','Sierra circular 7-1/4"',2,119],['TL-203','Flexómetro 5m',2,4.8],['TL-204','Llave estilson 14"',2,18.2],
+  ['FE-300','Tornillos 1" (caja 100)',3,3.2],['FE-301','Tuercas M8 (caja 100)',3,2.9],['FE-302','Cinta teflón',3,0.9],['FE-303','Candado de acero 50mm',3,7.4],['FE-304','Taquete expansivo 3/8" (caja 50)',3,5.4],
+  ['OF-400','Resma papel carta (500 hojas)',4,5.9],['OF-401','Marcadores permanentes (pack 12)',4,8.3],['OF-402','Engrapadora metálica',4,6.1],['OF-403','Archivero metálico 3 gavetas',4,74],['OF-404','Cinta canela 48mm x 150m',4,2.4],
+  ['IL-500','Foco LED 9W luz fría',5,1.8],['IL-501','Lámpara de escritorio LED',5,19.9],['IL-502','Reflector LED 50W exterior',5,22],['IL-503','Tira LED 5m RGB',5,12.5],
+  ['SE-600','Cámara IP interior 1080p',6,38],['SE-601','Casco de seguridad dieléctrico',6,9.5],['SE-602','Guantes de trabajo nitrilo',6,3.4],['SE-603','Extintor PQS 2kg',6,31],
+  ['RD-700','Cable UTP Cat6 gris (rollo 305m)',7,94],['RD-701','Switch de escritorio 8 puertos Gigabit',7,26.5],['RD-702','Conector RJ45 Cat6 (bolsa 100)',7,11.2],
+  ['EM-800','Caja de cartón reforzada 40x30x25cm',8,1.6],['EM-801','Rollo película stretch 18"',8,9.8]
+ ];
+ D.categories._w(cats.map((name,i)=>({id:i+1,name})));
+ D.warehouses._w(whs.map((name,i)=>({id:i+1,name})));
+ D.products._w(prods.map((p,i)=>({id:i+1,sku:p[0],name:p[1],category_id:p[2],price:p[3]})));
+ const st=[];prods.forEach((_,i)=>whs.forEach((_,w)=>{const p=i+1,wh=w+1;if((p+wh)%5==0)return;
+  const qty=(p*wh)%7==0?(p%7)+2:((p*37+wh*53)%135)+12;
+  st.push({id:st.length+1,product_id:p,warehouse_id:wh,qty})}));
+ D.stock._w(st);
+ const mv=[],T=['in','out','transfer'],U=['Admin','Olga Operadora','Carlos Almacén'];
+ for(let i=0;i<36;i++){const t=T[i%3],w1=i%5+1,w2=(i+1)%5+1;
+  mv.push({id:i+1,date:new Date(Date.now()-(36-i)*72e5).toISOString().slice(0,16).replace('T',' '),type:t,
+   product_id:(i*5)%prods.length+1,from:t=='in'?'':w1,to:t=='out'?'':w2,qty:(i%8)+2,user:U[i%3]})}
+ D.movements._w(mv);
+ const sampleTxt=btoa(unescape(encodeURIComponent('Acta de recepción #1042\nAlmacén: Principal\nEstatus: Verificado sin incidencias')));
+ D.files._w([
+  {id:1,path:'/evidence',type:'dir',content:''},
+  {id:2,path:'/evidence/recepciones',type:'dir',content:''},
+  {id:3,path:'/evidence/auditorias',type:'dir',content:''},
+  {id:4,path:'/evidence/recepciones/acta_1042.txt',type:'file',content:'data:text/plain;base64,'+sampleTxt},
+  {id:5,path:'/evidence/auditorias/conteo_mensual.csv',type:'file',content:'data:text/csv;base64,'+btoa('SKU,Conteo,Diferencia\nEL-100,45,0\nTL-200,18,-1')}
+ ]);
+}
+async function adjust(p,w,d){const rows=D.stock._r();let s=rows.find(r=>r.product_id==p&&r.warehouse_id==w);
+ if(!s){s={id:String(Math.max(0,...rows.map(r=>+r.id))+1),product_id:p,warehouse_id:w,qty:0};rows.push(s)}
+ if(+s.qty+d<0)throw Error('Existencias insuficientes en ese almacén (disponibles: '+s.qty+')');
+ s.qty=+s.qty+d;D.stock._w(rows)}
+/* ===== Auth / sessions / permissions ===== */
+let me=null;const can=p=>me&&me.perms.includes(p);
+async function loadMe(){const id=sessionStorage.sess;me=null;if(!id)return;const u=await D.users.find(id);if(!u)return;
+ const r=await D.roles.find(u.role_id);me={...u,role:r?.name,perms:(r?.perms||'').split('|')}}
+const NAV=[['dash','Panel'],['products','Productos','products'],['categories','Categorías','categories'],['warehouses','Almacenes','warehouses'],
+ ['movements','Movimientos','movements'],['reports','Informes','reports'],['files','Evidencias (FTP)','files'],['users','Usuarios','users'],['roles','Roles','roles'],['profile','Mi cuenta']];
+function authShell(h){$('#app').innerHTML=`<div class="auth"><h2 class="mb-3">StockLine</h2><div id="flash"></div><div class="card card-body">${h}</div></div>`}
+function shell(active,html){$('#app').innerHTML=`<div class="shell"><nav class="side"><h1>StockLine</h1>
+ ${NAV.filter(n=>!n[2]||can(n[2])).map(n=>`<a href="#${n[0]}" class="${n[0]==active?'on':''}">${n[1]}</a>`).join('')}
+ <a href="#" id="out">Cerrar sesión (${H.esc(me.name)})</a></nav><main class="p-4 flex-grow-1"><div id="flash"></div>${html}</main></div>`;
+ $('#out').onclick=e=>{e.preventDefault();sessionStorage.removeItem('sess');location.hash='';route()}}
+function login(){
+ authShell(`<form id="f"><h5>Iniciar sesión</h5><label class="form-label mt-2">Correo electrónico</label><input name="email" type="email" class="form-control" value="${H.esc(C.get('remember')||'')}" required>
+ <label class="form-label mt-2">Contraseña</label><input name="pw" type="password" class="form-control" required>
+ <div class="form-check my-3"><input class="form-check-input" type="checkbox" name="rem" id="rem" ${C.get('remember')?'checked':''}><label for="rem" class="form-check-label">Recordar mi correo (cookie)</label></div>
+ <button class="btn btn-teal w-100">Entrar</button><a href="#forgot" class="d-block mt-3">¿Olvidaste tu contraseña?</a>
+ <p class="small text-muted mt-3 mb-0">Demo: admin@demo.com / admin123 &middot; op@demo.com / op123 &middot; audit@demo.com / audit123 &middot; almacen@demo.com / alm123</p></form>`);
+ $('#f').onsubmit=async ev=>{ev.preventDefault();const d=Object.fromEntries(new FormData(ev.target));
+  const u=(await D.users.all()).find(x=>x.email==d.email.trim().toLowerCase()&&x.pass==H.hash(d.pw));
+  if(!u)return flash('Correo o contraseña incorrectos.','danger');
+  sessionStorage.sess=u.id;d.rem?C.set('remember',u.email):C.del('remember');location.hash='dash';route()}}
+function forgot(){
+ authShell(`<form id="f"><h5>Recuperar contraseña</h5><p class="text-muted small">Te enviamos por correo un enlace válido por 15 minutos.</p>
+ <input name="email" type="email" class="form-control" placeholder="Tu correo electrónico" required><button class="btn btn-teal w-100 mt-3">Enviar enlace de recuperación</button>
+ <a href="#" class="d-block mt-3">Volver a iniciar sesión</a></form><div id="mail"></div>`);
+ $('#f').onsubmit=async ev=>{ev.preventDefault();const em=new FormData(ev.target).get('email').toLowerCase();
+  const u=(await D.users.all()).find(x=>x.email==em);let out='<p class="mt-3 small">Si el correo existe, se envió un enlace de recuperación.</p>';
+  if(u){const t=H.hash(em+Date.now()+Math.random());localStorage['tok_'+t]=u.id+'|'+(Date.now()+9e5);
+   out+=`<div class="alert alert-info small mt-2"><b>Bandeja de salida simulada</b> (sin SMTP en una página estática)<br>Para: ${H.esc(em)}<br>Asunto: Restablece tu contraseña<br><a href="#reset/${t}">Restablecer mi contraseña</a></div>`}
+  $('#mail').innerHTML=out}}
+function reset(t){const v=(localStorage['tok_'+t]||'').split('|');
+ if(!v[0]||Date.now()>+v[1])return authShell('<p>Este enlace es inválido o ya expiró.</p><a href="#forgot">Solicitar un enlace nuevo</a>');
+ authShell(`<form id="f"><h5>Elige una nueva contraseña</h5><input name="pw" type="password" minlength="6" class="form-control" required><button class="btn btn-teal w-100 mt-3">Guardar contraseña</button></form>`);
+ $('#f').onsubmit=async ev=>{ev.preventDefault();await D.users.save({id:v[0],pass:H.hash(new FormData(ev.target).get('pw'))});
+  localStorage.removeItem('tok_'+t);location.hash='';route()}}
+/* ===== Generic CRUD controller (products, categories, warehouses, users, roles) ===== */
+const ENT={products:{t:'Productos',f:[['sku','SKU'],['name','Nombre'],['category_id','Categoría','categories'],['price','Precio','number']]},
+ categories:{t:'Categorías',f:[['name','Nombre']]},warehouses:{t:'Almacenes',f:[['name','Nombre']]},
+ users:{t:'Usuarios',f:[['name','Nombre'],['email','Correo','email'],['pass','Contraseña','password'],['role_id','Rol','roles']]},
+ roles:{t:'Roles',f:[['name','Nombre'],['perms','Permisos','perms']]}};
+const TY=['number','email','password','perms'],FK={categories:['products','category_id'],warehouses:['stock','warehouse_id'],products:['stock','product_id'],roles:['users','role_id']};
+async function crud(k){
+ const e=ENT[k],rows=await D[k].all(),refs={};
+ for(const f of e.f)if(f[2]&&!TY.includes(f[2]))refs[f[2]]=await D[f[2]].all();
+ const show=(f,r)=>H.esc(f[2]=='password'?'••••':f[2]=='perms'?r[f[0]].split('|').map(p=>PL[p]||p).join(', '):refs[f[2]]?(refs[f[2]].find(x=>x.id==r[f[0]])?.name??'-'):r[f[0]]);
+ const inp=(f,v='')=>{const[n,,t]=f;
+  if(refs[t])return`<select name="${n}" class="form-select" required>${refs[t].map(o=>`<option value="${o.id}" ${o.id==v?'selected':''}>${H.esc(o.name)}</option>`).join('')}</select>`;
+  if(t=='perms')return PERMS.map(p=>`<label class="me-3"><input type="checkbox" name="${n}" value="${p}" ${v.split('|').includes(p)?'checked':''}> ${PL[p]}</label>`).join('');
+  return`<input name="${n}" type="${t||'text'}" value="${t=='password'?'':H.esc(v)}" class="form-control" ${t=='password'?'placeholder="Déjala vacía para conservar la actual"':'required'} ${t=='number'?'step="0.01" min="0"':''}>`};
+ shell(k,`<div class="d-flex justify-content-between mb-3"><h3>${e.t}</h3><button class="btn btn-teal" id="new">Nuevo</button></div><div id="form"></div>
+ <div class="table-wrap card"><table class="table table-hover mb-0"><thead><tr>${e.f.map(f=>`<th>${f[1]}</th>`).join('')}<th></th></tr></thead><tbody>
+ ${rows.map(r=>`<tr>${e.f.map(f=>`<td>${show(f,r)}</td>`).join('')}<td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-secondary" data-e="${r.id}">Editar</button> <button class="btn btn-sm btn-outline-danger" data-d="${r.id}">Eliminar</button></td></tr>`).join('')||'<tr><td class="text-muted" colspan="9">Aún no hay registros. Usa Nuevo para agregar uno.</td></tr>'}</tbody></table></div>`);
+ const edit=(r={})=>{$('#form').innerHTML=`<form class="card card-body mb-3"><h5>${r.id?'Editar':'Nuevo'} registro</h5><div class="row g-3">${e.f.map(f=>`<div class="col-md-6"><label class="form-label">${f[1]}</label>${inp(f,r[f[0]])}</div>`).join('')}</div>
+  <div class="mt-3"><button class="btn btn-teal">Guardar</button> <button type="button" class="btn btn-link" id="cx">Cancelar</button></div></form>`;
+  $('#cx').onclick=()=>$('#form').innerHTML='';
+  $('#form form').onsubmit=async ev=>{ev.preventDefault();const fd=new FormData(ev.target),o={id:r.id};
+   for(const f of e.f)o[f[0]]=f[2]=='perms'?fd.getAll(f[0]).join('|'):fd.get(f[0]);
+   if(k=='users'){o.email=o.email.toLowerCase();if(rows.some(x=>x.email==o.email&&x.id!=r.id))return flash('Ese correo ya está en uso.','danger');
+    if(o.pass)o.pass=H.hash(o.pass);else if(r.id)delete o.pass;else return flash('La contraseña es obligatoria para usuarios nuevos.','danger')}
+   if(!o.id)delete o.id;await D[k].save(o);await crud(k);flash('Guardado')}};
+ $('#new').onclick=()=>edit();
+ $$('[data-e]').forEach(b=>b.onclick=()=>edit(rows.find(r=>r.id==b.dataset.e)));
+ $$('[data-d]').forEach(b=>b.onclick=async()=>{const id=b.dataset.d,fk=FK[k];
+  if(k=='users'&&id==me.id)return flash('No puedes eliminar tu propia cuenta.','danger');
+  if(fk&&(await D[fk[0]].all()).some(x=>x[fk[1]]==id&&(fk[0]!='stock'||+x.qty>0)))return flash('No se puede eliminar: el registro está en uso.','danger');
+  if(!confirm('¿Eliminar este registro?'))return;
+  if(fk&&fk[0]=='stock')D.stock._w(D.stock._r().filter(x=>x[fk[1]]!=id));
+  await D[k].del(id);await crud(k);flash('Eliminado')})}
+/* ===== Dashboard ===== */
+async function dash(){
+ const[P,W,S]=await Promise.all([D.products.all(),D.warehouses.all(),D.stock.all()]);
+ shell('dash',`<h3>Panel</h3><p class="text-muted">Bienvenido(a), ${H.esc(me.name)} (${H.esc(me.role)}).</p>
+ <div class="row g-3 mb-4"><div class="col-6 col-md-3"><div class="card card-body"><div class="fs-2">${P.length}</div>productos</div></div>
+ <div class="col-6 col-md-3"><div class="card card-body"><div class="fs-2">${W.length}</div>almacenes</div></div>
+ <div class="col-6 col-md-3"><div class="card card-body"><div class="fs-2">${S.reduce((a,s)=>a+ +s.qty,0)}</div>unidades en existencia</div></div>
+ <div class="col-6 col-md-3"><div class="card card-body"><div class="fs-2">${S.filter(s=>+s.qty<10).length}</div>líneas con poca existencia</div></div></div>
+ <h5>Existencias actuales</h5><div class="table-wrap card"><table class="table mb-3"><thead><tr><th>Producto</th><th>Almacén</th><th>Cant.</th></tr></thead><tbody>
+ ${S.map(s=>`<tr><td>${H.esc(P.find(p=>p.id==s.product_id)?.name)}</td><td>${H.esc(W.find(w=>w.id==s.warehouse_id)?.name)}</td><td>${s.qty} ${+s.qty<10?'<span class="badge text-bg-warning">bajo</span>':''}</td></tr>`).join('')}</tbody></table></div>
+ <button class="btn btn-outline-secondary" id="bk">Descargar todas las tablas en CSV</button>`);
+ $('#bk').onclick=()=>Object.keys(D).forEach(k=>H.save(k+'.csv','text/csv',localStorage['csv_'+k]||''))}
+/* ===== Movements: entries, exits, transfers with stock control ===== */
+async function movements(){
+ const[P,W,M]=await Promise.all([D.products.all(),D.warehouses.all(),D.movements.all()]);
+ const nm=(a,id)=>H.esc(a.find(x=>x.id==id)?.name??''),opt=a=>a.map(o=>`<option value="${o.id}">${H.esc(o.name)}</option>`).join('');
+ shell('movements',`<h3>Movimientos</h3><form id="f" class="card card-body mb-4"><div class="row g-3">
+ <div class="col-md-3"><label class="form-label">Tipo</label><select name="type" class="form-select"><option value="in">Entrada</option><option value="out">Salida</option><option value="transfer">Transferencia</option></select></div>
+ <div class="col-md-3"><label class="form-label">Producto</label><select name="product" class="form-select" required>${opt(P)}</select></div>
+ <div class="col-md-2" id="gf" hidden><label class="form-label">Origen</label><select name="from" class="form-select">${opt(W)}</select></div>
+ <div class="col-md-2" id="gt"><label class="form-label">Destino</label><select name="to" class="form-select">${opt(W)}</select></div>
+ <div class="col-md-2"><label class="form-label">Cantidad</label><input name="qty" type="number" min="1" class="form-control" required></div></div>
+ <div><button class="btn btn-teal mt-3">Registrar movimiento</button></div></form>
+ <div class="table-wrap card"><table class="table mb-0"><thead><tr><th>Fecha</th><th>Tipo</th><th>Producto</th><th>Origen</th><th>Destino</th><th>Cant.</th><th>Usuario</th></tr></thead><tbody>
+ ${M.slice().reverse().map(m=>`<tr><td>${m.date}</td><td>${{in:'Entrada',out:'Salida',transfer:'Transferencia'}[m.type]}</td><td>${nm(P,m.product_id)}</td><td>${nm(W,m.from)}</td><td>${nm(W,m.to)}</td><td>${m.qty}</td><td>${H.esc(m.user)}</td></tr>`).join('')||'<tr><td colspan="7" class="text-muted">Aún no hay movimientos. Registra la primera entrada arriba.</td></tr>'}</tbody></table></div>`);
+ const f=$('#f');f.type.onchange=()=>{$('#gf').hidden=f.type.value=='in';$('#gt').hidden=f.type.value=='out'};
+ f.onsubmit=async ev=>{ev.preventDefault();const d=Object.fromEntries(new FormData(f)),q=+d.qty;
+  try{if(d.type=='transfer'&&d.from==d.to)throw Error('El origen y el destino deben ser distintos.');
+   if(d.type!='in')await adjust(d.product,d.from,-q);if(d.type!='out')await adjust(d.product,d.to,q);
+   await D.movements.save({date:H.now(),type:d.type,product_id:d.product,from:d.type=='in'?'':d.from,to:d.type=='out'?'':d.to,qty:q,user:me.name});
+   await movements();flash('Movimiento registrado')}catch(x){flash(x.message,'danger')}}}
+/* ===== Reports: CSV / Excel / PDF ===== */
+async function reports(){
+ const[P,W,C2,S,M]=await Promise.all([D.products.all(),D.warehouses.all(),D.categories.all(),D.stock.all(),D.movements.all()]);
+ const n=(a,id)=>a.find(x=>x.id==id)?.name??'';
+ const SETS={inventory:[['Producto','SKU','Almacén','Cant.'],S.map(s=>{const p=P.find(x=>x.id==s.product_id)||{};return[p.name,p.sku,n(W,s.warehouse_id),s.qty]})],
+  movements:[['Fecha','Tipo','Producto','Origen','Destino','Cant.','Usuario'],M.map(m=>[m.date,{in:'Entrada',out:'Salida',transfer:'Transferencia'}[m.type],n(P,m.product_id),n(W,m.from),n(W,m.to),m.qty,m.user])],
+  products:[['SKU','Nombre','Categoría','Precio'],P.map(p=>[p.sku,p.name,n(C2,p.category_id),p.price])]};
+ const tbl=(h,b)=>`<table border="1" cellpadding="4" style="border-collapse:collapse"><tr>${h.map(x=>`<th>${H.esc(x)}</th>`).join('')}</tr>${b.map(r=>`<tr>${r.map(x=>`<td>${H.esc(x)}</td>`).join('')}</tr>`).join('')}</table>`;
+ shell('reports',`<h3>Informes</h3><div class="d-flex flex-wrap gap-2 mb-3"><select id="ds" class="form-select w-auto"><option value="inventory">Inventario por almacén</option><option value="movements">Historial de movimientos</option><option value="products">Catálogo de productos</option></select>
+ <button class="btn btn-teal" id="xc">CSV</button><button class="btn btn-teal" id="xx">Excel</button><button class="btn btn-teal" id="xp">PDF</button></div><div class="table-wrap card card-body" id="pv"></div>`);
+ const cur=()=>SETS[$('#ds').value],draw=()=>$('#pv').innerHTML=tbl(...cur()).replace('<table','<table class="table"').replace(/ border="1"| cellpadding="4"| style="[^"]*"/g,'');
+ draw();$('#ds').onchange=draw;
+ $('#xc').onclick=()=>{const[h,b]=cur();H.save($('#ds').value+'.csv','text/csv',H.csv(b.map(r=>Object.fromEntries(r.map((v,i)=>[h[i],v]))),h))};
+ $('#xx').onclick=()=>H.save($('#ds').value+'.xls','application/vnd.ms-excel','<meta charset="utf-8">'+tbl(...cur()));
+ $('#xp').onclick=()=>{const w=window.open('','_blank');w.document.write(`<title>${$('#ds').value}</title><body style="font-family:sans-serif"><h2>StockLine - ${$('#ds').value} (${H.now()})</h2>${tbl(...cur())}`);w.document.close();w.focus();w.print()}}
+/* ===== Evidence manager (virtual FTP: upload, download, delete files; create/delete folders) ===== */
+let cwd='/';
+async function files(){
+ const all=await D.files.all(),par=p=>p.slice(0,p.lastIndexOf('/'))||'/',base=p=>p.slice(p.lastIndexOf('/')+1),join=n=>(cwd=='/'?'':cwd)+'/'+n;
+ const here=all.filter(f=>par(f.path)==cwd).sort((a,b)=>a.type.localeCompare(b.type)||a.path.localeCompare(b.path));
+ shell('files',`<h3>Archivos de evidencia <small class="text-muted fs-6">ruta remota: ${H.esc(cwd)}</small></h3>
+ <div class="card card-body mb-3"><div class="row g-2"><div class="col-md-5"><input type="file" id="up" class="form-control"></div>
+ <div class="col-md-4"><input id="dn" class="form-control" placeholder="Nombre de la carpeta nueva"></div>
+ <div class="col-md-3 d-flex gap-2"><button class="btn btn-teal" id="mk">Crear carpeta</button>${cwd!='/'?'<button class="btn btn-outline-secondary" id="upd">Subir nivel</button>':''}</div></div></div>
+ <div class="table-wrap card"><table class="table mb-0"><thead><tr><th>Nombre</th><th>Tipo</th><th>Tamaño</th><th></th></tr></thead><tbody>
+ ${here.map(f=>`<tr><td>${f.type=='dir'?`<a href="#" data-o="${H.esc(f.path)}">${H.esc(base(f.path))}/</a>`:H.esc(base(f.path))}</td><td>${f.type=='dir'?'Carpeta':'Archivo'}</td><td>${f.type=='dir'?'':Math.ceil(f.content.length*.75/1024)+' KB'}</td>
+ <td class="text-end text-nowrap">${f.type=='file'?`<button class="btn btn-sm btn-outline-secondary" data-dl="${f.id}">Descargar</button> `:''}<button class="btn btn-sm btn-outline-danger" data-rm="${f.id}">Eliminar</button></td></tr>`).join('')||'<tr><td colspan="4" class="text-muted">Esta carpeta está vacía. Sube un archivo o crea una carpeta.</td></tr>'}</tbody></table></div>`);
+ const dup=n=>all.some(f=>f.path==join(n));
+ $('#up').onchange=ev=>{const f=ev.target.files[0];if(!f)return;if(f.size>7e5)return flash('El archivo pesa más de 700 KB.','danger');
+  if(dup(f.name))return flash('Ya existe un archivo con ese nombre aquí.','danger');
+  const r=new FileReader();r.onload=async()=>{await D.files.save({path:join(f.name),type:'file',content:r.result});await files();flash('Archivo subido: '+f.name)};r.readAsDataURL(f)};
+ $('#mk').onclick=async()=>{const n=$('#dn').value.trim().replace(/[\/\\]/g,'');if(!n)return flash('Escribe un nombre de carpeta.','danger');
+  if(dup(n))return flash('Ese nombre ya existe aquí.','danger');await D.files.save({path:join(n),type:'dir',content:''});await files();flash('Carpeta creada')};
+ if($('#upd'))$('#upd').onclick=()=>{cwd=par(cwd);files()};
+ $$('[data-o]').forEach(a=>a.onclick=e=>{e.preventDefault();cwd=a.dataset.o;files()});
+ $$('[data-dl]').forEach(b=>b.onclick=()=>{const f=all.find(x=>x.id==b.dataset.dl),a=document.createElement('a');a.href=f.content;a.download=base(f.path);a.click()});
+ $$('[data-rm]').forEach(b=>b.onclick=async()=>{const f=all.find(x=>x.id==b.dataset.rm);
+  if(!confirm('¿Eliminar '+base(f.path)+(f.type=='dir'?' y todo su contenido?':'?')))return;
+  D.files._w(D.files._r().filter(x=>x.path!=f.path&&!x.path.startsWith(f.path+'/')));await files();flash('Eliminado')})}
+/* ===== My account: password change + cookie manager ===== */
+function profile(){
+ shell('profile',`<h3>Mi cuenta</h3><div class="row g-4"><div class="col-lg-5"><form id="pw" class="card card-body"><h5>Cambiar contraseña</h5>
+ <input name="cur" type="password" class="form-control mb-2" placeholder="Contraseña actual" required><input name="nw" type="password" minlength="6" class="form-control mb-3" placeholder="Contraseña nueva (mín. 6 caracteres)" required>
+ <button class="btn btn-teal">Actualizar contraseña</button></form></div>
+ <div class="col-lg-7"><div class="card card-body"><h5>Cookies</h5><div class="row g-2"><div class="col"><input id="cn" class="form-control" placeholder="Nombre"></div><div class="col"><input id="cv" class="form-control" placeholder="Valor"></div>
+ <div class="col-3"><input id="cs" type="number" class="form-control" value="3600" title="Segundos hasta que caduque"></div></div>
+ <div class="mt-2 d-flex gap-2"><button class="btn btn-teal" id="cset">Establecer</button><button class="btn btn-outline-secondary" id="cget">Leer</button><button class="btn btn-outline-danger" id="cdel">Eliminar</button></div>
+ <div id="cl" class="mt-3 small"></div></div></div></div>`);
+ $('#pw').onsubmit=async ev=>{ev.preventDefault();const d=Object.fromEntries(new FormData(ev.target));
+  if(H.hash(d.cur)!=me.pass)return flash('La contraseña actual es incorrecta.','danger');
+  await D.users.save({id:me.id,pass:H.hash(d.nw)});ev.target.reset();flash('Contraseña actualizada')};
+ const list=()=>$('#cl').innerHTML=C.all().map(c=>`<code>${H.esc(c[0])}</code> = ${H.esc(decodeURIComponent(c[1]))}`).join('<br>')||'No hay cookies establecidas.';list();
+ $('#cset').onclick=()=>{const n=$('#cn').value.trim();if(!n)return flash('Escribe un nombre de cookie.','danger');C.set(n,$('#cv').value,+$('#cs').value||60);list();
+  if(C.get(n)===null)flash('El navegador bloqueó la cookie. Las cookies requieren http(s); abre este archivo desde un servidor web en lugar de file://.','warning');else flash('Cookie establecida; caduca en '+($('#cs').value||60)+' s.')};
+ $('#cget').onclick=()=>{const v=C.get($('#cn').value.trim());flash(v===null?'No existe una cookie con ese nombre.':'Valor: '+v,v===null?'warning':'info')};
+ $('#cdel').onclick=()=>{C.del($('#cn').value.trim());list();flash('Cookie eliminada')}}
+/* ===== Router ===== */
+const V={dash,products:()=>crud('products'),categories:()=>crud('categories'),warehouses:()=>crud('warehouses'),users:()=>crud('users'),roles:()=>crud('roles'),movements,reports,files,profile};
+async function route(){
+ const[n,a]=(location.hash.slice(1)||'dash').split('/');
+ if(n=='forgot')return forgot();if(n=='reset')return reset(a);
+ await loadMe();if(!me)return login();
+ const nav=NAV.find(x=>x[0]==n);if(!nav)return dash();
+ if(nav[2]&&!can(nav[2]))return shell(n,'<div class="alert alert-warning">Tu rol no incluye acceso a esta sección.</div>');
+ V[n]()}
+addEventListener('hashchange',route);seed();route();
+</script></body></html>

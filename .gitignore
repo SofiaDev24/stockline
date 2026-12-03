@@ -1,0 +1,21 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Environment: never commit real values
+.env
+.env.*
+!.env.example
+
+# Node / tooling
+node_modules/
+npm-debug.log*
+
+# Build output and files downloaded from the app
+dist/
+_site/
+*.log
+*.csv
+*.xls
